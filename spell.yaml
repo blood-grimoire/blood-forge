@@ -1,0 +1,36 @@
+name: blood-forge
+version: 0.1.0
+status: cast
+purpose: Request Hook validation from an authorized node and report the verdict, on the corrected Blood Petition chain (blood-petition at b0b6247): exactly one registered operation, hook_validate, its params built from a template whose values are JSON-escaped data, parsed as exactly one JSON object by the structural parser in the spell, judged against the registered schema, with the envelope built by the spell itself from the parsed tree; the code value also faces the local pipeline checks from Hookcraft S2 (hex form, the 65,535-byte cap, the wasm magic). The spell asks; it never installs.
+stance: open-local
+capabilities:
+  - pkg/http (declared by the package — Clock, Fs, Net, Process, Random, Scheduler)
+  - std.sys.Fs
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: pkg/http's wide capability set (Clock, Fs, Net, Process, Random, Scheduler), reported as declared, not hidden; plus this spell's own Fs reads of the policy and template files
+  enforced: the operation must stand in the registered table (exactly one operation, hook_validate; submit, SetHook, and every other name refused as unregistered) before any other step; the Gate judgement runs before the body is built and a DENY ends the run with no wire contact; the parsed policy becomes the ClientFetchConfig, so judge and client read the same document in the same run; the filled params are parsed by the structural parser in the spell (exactly one JSON object; escapes decoded before keys are judged; duplicate keys refused at every depth; trailing content refused) and the parsed tree must pass the schema check (the one required key code as a string, no other key, no forbidden key at any depth); the code value must pass the local pipeline checks (well-formed even-length hex, at most 65,535 bytes, the wasm magic 0061736D); the envelope is built from the parsed tree and serialized once, its method from the registered spec; the response limit is enforced by pkg/http at the wire under a compiled-in operator ceiling of 1048576 bytes; template values are JSON-escaped by this spell's code, which keeps a value data inside the body
+prohibited:
+  - https (pkg/tls is unaudited)
+  - signing
+  - transaction_submission (no SetHook path exists in this spell; an install operation is refused as unregistered before the wire)
+  - retries
+deterministic: true
+inputs:
+  argv: the policy file path, the URL, the operation name (hook_validate), the template file path, then key=value arguments (max_bytes=<n> sets the response limit, default 262144, capped at the operator ceiling of 1048576, and fills no place)
+outputs:
+  stdout: one verdict line (POSTED with status, byte count, and FNV-1a 64 digest, then the body verbatim — the node's hook_validate verdict; or the Gate DENY line verbatim; or EXCEEDED; or POST_ERROR), POLICY_ERROR, TEMPLATE_ERROR, PARAM_ERROR, or FORGE_ERROR on a usage, policy, operation, or template failure
+  exit_code: 0 on a posted response of any status, 1 on a denial, an exceeded limit, or a transport failure, 2 on a policy, template, param, operation, or usage error
+limits:
+  response_bytes: the max_bytes argument, default 262144, capped by the compiled-in operator ceiling of 1048576 bytes, enforced at the wire by pkg/http
+  timeout_ms: 20000
+  requests_per_run: 1
+verification:
+  unit_tests: { required: true, result: "pass, 18 of 18 (FNV-1a 64 vectors, the Gate chain's verdicts, the receipt line, limit parsing, the operator ceiling, the one-operation table, template substitution with JSON escaping, last-value-wins, missing-key and unclosed-place errors, the params shape check, the envelope, the structural parser — decoded keys, trailing content, duplicates at depth, malformed structures, the envelope built from the parsed data — and the local pipeline checks)" }
+  negative_tests: { required: true, result: "pass, twelve refusals on Forge's own chain — submit, SetHook, and server_info as unregistered operations; an escaped prohibited key; a duplicate key at depth; trailing content; an envelope member; a missing code; a wrong-kind code; a non-hex code; a bad-magic code; an over-ceiling limit — each earned its named refusal, and a tallying proxy in front of Mock counts zero of them reaching the server" }
+  property_tests: { required: true, result: "pass, the cross-check's Python port of the body builder agrees on a six-case corpus including hostile values, its digest agrees on every fetched body, and the tallying proxy's recorded request body names the registered method hook_validate and carries the caller's code unaltered" }
+  independent_implementation: { required: true, result: "pass, forge.py agrees on the Mock run carrying the node's recorded verdict for the Pulse module, and its live HTTPS posts to the Xahau testnet node reproduce the recorded verdict field for field (valid=true, instruction_count_hook 54835, instruction_count_cbak 0) and earn valid=false for a truncated module" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: [COM-03, COM-06, COM-07, COM-11]
+  gates_passed: none — the COM battery stands 0/12

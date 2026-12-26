@@ -1,0 +1,1 @@
+{"routes": [{"path": "/", "status": 200, "headers": [{"name": "Content-Type", "value": "application/json"}], "body": "{\"result\": {\"instruction_count_cbak\": \"0\", \"instruction_count_hook\": \"54835\", \"log\": [\"HookSet(50)[]: GuardCheck Total worse-case execution count: 54835\"], \"status\": \"success\", \"valid\": true}}"}]}

@@ -1,0 +1,1486 @@
+// Blood Forge — a Hook validation asker written in Blood, of
+// the blood-grimoire house. One of the Ledger writing's casts
+// of Batch D, built on the corrected Blood Petition chain
+// (blood-petition at b0b6247, the BG-01-A repair). The spell
+// asks an authorized node to validate one Hook's CreateCode
+// and reports the verdict. The spell asks; it never installs.
+// No code path in this spell builds a SetHook, signs anything,
+// or submits anything: the one registered operation is a
+// validation request, and validation changes nothing on any
+// ledger.
+//
+// The chain is the corrected Petition chain, unchanged in
+// shape: Blood Vessel's parse validates the URL, Blood Gate's
+// policy judges the destination before any request is built,
+// the parsed policy configures the transport, and pkg/http
+// carries the request under a response limit enforced at the
+// wire. A DENY ends the run before any request is built.
+//
+// The operation stands in a registered table inside this
+// spell, and the table holds exactly ONE operation:
+// hook_validate. The caller names the operation. A name the
+// table does not hold — submit, SetHook, server_info, any
+// string at all — earns FORGE_ERROR op=<op> before the Gate
+// judgement, before the template is read, before the wire.
+//
+// The template file holds the operation's params object, with
+// {{key}} places. Each key=value argument fills its place,
+// JSON-escaped. A place with no argument ends the run:
+// TEMPLATE_ERROR missing=<key>, exit 2, no wire. A value is
+// data. A value is never an instruction, and the escaping is
+// what keeps it data inside the JSON body.
+//
+// The filled params face the corrected chain's structural
+// judgement: a structural parser in this spell parses the text
+// as exactly one JSON object — escapes decoded before keys are
+// judged, duplicate keys refused at every depth, trailing
+// content refused — and the parsed tree must pass the schema
+// check against the registered spec (the one required key
+// code, a string; no other top-level key; no key from the
+// forbidden family — method, tx_blob, secret, seed, and their
+// kin — at any depth). A shape failure earns PARAM_ERROR,
+// exit 2, no wire. The envelope is built from the parsed tree
+// and serialized once, its method the registered spec's name.
+//
+// The code value itself faces the local pipeline checks this
+// spell carries from Hookcraft S2, the checks a byte string
+// can carry: the hex is well-formed and even in length, the
+// module is at most 65,535 bytes (the Hooks size cap the S2
+// record names), and the first four bytes are the wasm magic
+// 0061736D. A failure earns PARAM_ERROR code=<reason>, exit 2,
+// no wire. The remaining S2 checks — guard counts, worst-case
+// instruction counts, import and export shapes — are the
+// node's own work: hook_validate runs the same checks as
+// SetHook preflight, and this spell reports the node's
+// verdict verbatim in the response body. The local checks are
+// a fence, not a verdict; the chapter says which is which.
+//
+// Usage: blood_forge <policy-file> <url> <op> <template-file> [key=value ...]
+//   The special argument max_bytes=<n> sets the response limit
+//   (default 262144) and is not a substitution. A repeated key
+//   fills its place with the last value given. The limit
+//   belongs to the operator: OPERATOR_MAX caps it at 1 MiB,
+//   compiled in. A request past the ceiling earns a refusal
+//   with the ceiling named; the spell never clamps in silence.
+//
+// Verdicts:
+//   POSTED status=<s> bytes=<n> fnv1a64=<d> url=<u>   then the body, exit 0
+//   DENY rule=<rule> url=<u>          (the Gate verdict, verbatim) exit 1
+//   EXCEEDED limit=<max> len=<n> url=<u>                   exit 1
+//   POST_ERROR url=<u>                                     exit 1
+//   POLICY_ERROR ... (as Blood Gate)                       exit 2
+//   TEMPLATE_ERROR missing=<key> | TEMPLATE_ERROR unclosed exit 2
+//   PARAM_ERROR missing=<key> | key=<key> | kind=<key> |
+//     duplicate=<key> | forbidden=<key> | shape |
+//     code=<empty|odd_length|bad_hex|too_large|bad_magic>  exit 2
+//   FORGE_ERROR arg=<arg> (an argument with no '=')        exit 2
+//   FORGE_ERROR op=<op> (an unregistered operation)        exit 2
+//   FORGE_ERROR max_bytes=<n> ceiling=1048576              exit 2
+//     (a limit argument past the operator ceiling)
+//
+// Capabilities: pkg/http's declared set (Clock, Fs, Net, Process,
+// Random, Scheduler) plus this spell's own Fs reads of the
+// policy and template files and Stdio. Plain HTTP only:
+// pkg/tls is unaudited, and this spell speaks no https. From
+// this court's machine the Xahau testnet node's plain-HTTP
+// port does not answer, so the Blood binary's live tier in
+// this chapter is the court's Mock carrying the node's
+// recorded hook_validate verdict for the Pulse module; the
+// live node verdict stands in the Python cross-check, which
+// posts the same module to the node over HTTPS and compares
+// it with the recorded verdict. The chapter states the tier
+// in the open, as the house requires. One request per run.
+
+namespace blood_forge
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43 || b == 45 || b == 46
+}
+
+priv fn is_host_char(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 45 || b == 46
+}
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_bracket_char(b: u8) -> bool {
+    is_hex(b) || b == 58 || b == 46
+}
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+priv fn find_or_end(s: str, needle: str) -> u64 {
+    s.find(needle) ?? s.len()
+}
+
+priv fn percent_ok(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 37 {
+            if i + 2 >= s.len() { return false }
+            if !is_hex(s.byte(i + 1)) || !is_hex(s.byte(i + 2)) { return false }
+            i = i + 3
+        } else {
+            i = i + 1
+        }
+    }
+    true
+}
+
+priv fn labels_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    let first = host.byte(0)
+    if first == 46 || first == 45 { return false }
+    if host.byte(host.len() - 1) == 46 { return false }
+    let label_start = true
+    let i: u64 = 0
+    while i < host.len() {
+        let b = host.byte(i)
+        if b == 46 {
+            if label_start { return false }
+            label_start = true
+        } else {
+            if label_start && b == 45 { return false }
+            label_start = false
+        }
+        i = i + 1
+    }
+    true
+}
+
+struct Parsed {
+    ok: bool,
+    reason: str,
+    scheme: str,
+    host: str,
+    bracketed: bool,
+    port: u64,
+    has_port: bool,
+}
+
+priv fn bad(reason: str) -> Parsed {
+    Parsed { ok: false, reason: reason.clone(), scheme: "", host: "", bracketed: false, port: 0, has_port: false }
+}
+
+// The Blood Vessel parse, returning fields instead of a verdict line. The
+// rules and their order are identical to blood-vessel v1.
+pub fn parse(url: str) -> Parsed {
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b < 33 || b == 127 { return bad("control_char") }
+        i = i + 1
+    }
+    let hash = find_or_end(url, "#")
+    let frag = if hash < url.len() { url[hash + 1..url.len()] } else { "" }
+    let rest = url[0..hash]
+    let colon = find_or_end(rest, ":")
+    if colon >= rest.len() { return bad("missing_scheme") }
+    let scheme_raw = rest[0..colon]
+    if scheme_raw.len() == 0 || !is_alpha(scheme_raw.byte(0)) { return bad("bad_scheme") }
+    let si: u64 = 1
+    while si < scheme_raw.len() {
+        if !is_scheme_char(scheme_raw.byte(si)) { return bad("bad_scheme") }
+        si = si + 1
+    }
+    if colon + 3 > rest.len() || rest[colon + 1..colon + 3] != "//" { return bad("missing_slashes") }
+    let after = rest[colon + 3..rest.len()]
+    let slash = find_or_end(after, "/")
+    let qmark = find_or_end(after, "?")
+    let auth_end = if slash < qmark { slash } else { qmark }
+    let authority = after[0..auth_end]
+    let tail = after[auth_end..after.len()]
+    if find_or_end(authority, "@") < authority.len() { return bad("credentials_in_url") }
+    let bracketed = authority.len() > 0 && authority.byte(0) == 91
+    let host = ""
+    let port_str = ""
+    let has_port = false
+    if bracketed {
+        let close = find_or_end(authority, "]")
+        if close >= authority.len() { return bad("bad_host_char") }
+        host = authority[1..close].clone()
+        let behind = authority[close + 1..authority.len()]
+        if behind.len() > 0 {
+            if behind.byte(0) != 58 { return bad("bad_host_char") }
+            has_port = true
+            port_str = behind[1..behind.len()].clone()
+        }
+    } else {
+        let c = find_or_end(authority, ":")
+        if c < authority.len() {
+            has_port = true
+            host = authority[0..c].clone()
+            port_str = authority[c + 1..authority.len()].clone()
+        } else {
+            host = authority.clone()
+        }
+    }
+    if host.len() == 0 { return bad("empty_host") }
+    if bracketed {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_bracket_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+    } else {
+        let hi: u64 = 0
+        while hi < host.len() {
+            if !is_host_char(host.byte(hi)) { return bad("bad_host_char") }
+            hi = hi + 1
+        }
+        if !labels_ok(host) { return bad("bad_host_char") }
+    }
+    let port: u64 = 0
+    if has_port {
+        if port_str.len() == 0 { return bad("bad_port") }
+        let pi: u64 = 0
+        while pi < port_str.len() {
+            if !is_digit(port_str.byte(pi)) { return bad("bad_port") }
+            pi = pi + 1
+        }
+        let pj: u64 = 0
+        while pj < port_str.len() {
+            if port <= 65535 { port = port * 10 + (port_str.byte(pj) - 48).to_u64() }
+            pj = pj + 1
+        }
+        if port == 0 || port > 65535 { return bad("port_out_of_range") }
+    }
+    let path = ""
+    let query = ""
+    if tail.len() > 0 && tail.byte(0) == 47 {
+        let q = find_or_end(tail, "?")
+        path = tail[0..q].clone()
+        if q < tail.len() { query = tail[q + 1..tail.len()].clone() }
+    } else if tail.len() > 0 && tail.byte(0) == 63 {
+        query = tail[1..tail.len()].clone()
+    }
+    if !percent_ok(path) || !percent_ok(query) || !percent_ok(frag) { return bad("bad_percent") }
+    Parsed {
+        ok: true, reason: "", scheme: lower(scheme_raw), host: lower(host),
+        bracketed: bracketed, port: port, has_port: has_port,
+    }
+}
+
+struct Policy {
+    schemes: Vec<str>,
+    hosts: Vec<str>,
+    ports: Vec<u64>,
+    allow_http: bool,
+    allow_private: bool,
+    error_line: u64,
+}
+
+pub fn parse_policy(text: str) -> Policy {
+    let pol = Policy {
+        schemes: [], hosts: [], ports: [],
+        allow_http: false, allow_private: false, error_line: 0,
+    }
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line.len() > 0 && line.byte(0) != 35 {
+            let sp = find_or_end(line, " ")
+            if sp >= line.len() {
+                pol.error_line = i + 1
+                return pol
+            }
+            let directive = line[0..sp]
+            let value = line[sp + 1..line.len()].trim()
+            if directive == "scheme" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.schemes.push(lower(value))
+            } else if directive == "host" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                pol.hosts.push(lower(value))
+            } else if directive == "port" {
+                if value.len() == 0 { pol.error_line = i + 1; return pol }
+                let digits = true
+                let di: u64 = 0
+                while di < value.len() {
+                    if !is_digit(value.byte(di)) { digits = false }
+                    di = di + 1
+                }
+                if !digits { pol.error_line = i + 1; return pol }
+                pol.ports.push(std.num.parse_u64(value) ?? 0)
+            } else if directive == "allow_http" || directive == "allow_private" {
+                if value != "true" && value != "false" {
+                    pol.error_line = i + 1
+                    return pol
+                }
+                if directive == "allow_http" {
+                    pol.allow_http = value == "true"
+                } else {
+                    pol.allow_private = value == "true"
+                }
+            } else {
+                pol.error_line = i + 1
+                return pol
+            }
+        }
+        i = i + 1
+    }
+    if pol.schemes.len() == 0 { pol.schemes.push("https") }
+    pol
+}
+
+// Four dot-separated decimal octets, each 0..255: (is_ip, a, b, c, d).
+priv fn ipv4(host: str) -> (bool, u64, u64, u64, u64) {
+    let parts: Vec<u64> = []
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= host.len() {
+        if i == host.len() || host.byte(i) == 46 {
+            if digits == 0 || digits > 3 || cur > 255 { return (false, 0, 0, 0, 0) }
+            parts.push(cur)
+            cur = 0
+            digits = 0
+        } else {
+            let b = host.byte(i)
+            if !is_digit(b) { return (false, 0, 0, 0, 0) }
+            cur = cur * 10 + (b - 48).to_u64()
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    if parts.len() != 4 { return (false, 0, 0, 0, 0) }
+    (true, parts[0], parts[1], parts[2], parts[3])
+}
+
+priv fn is_private_host(p: Parsed) -> bool {
+    if p.bracketed {
+        let h = p.host
+        if h == "::1" || h == "::" { return true }
+        if h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") { return true }
+        if h.starts_with("fc") || h.starts_with("fd") { return true }
+        return false
+    }
+    if p.host == "localhost" { return true }
+    let (is_ip, a, b, _c, _d) = ipv4(p.host)
+    if !is_ip { return false }
+    if a == 0 || a == 10 || a == 127 { return true }
+    if a == 172 && b >= 16 && b <= 31 { return true }
+    if a == 192 && b == 168 { return true }
+    if a == 169 && b == 254 { return true }
+    if a == 100 && b >= 64 && b <= 127 { return true }
+    false
+}
+
+priv fn host_matches(pat: str, host: str) -> bool {
+    if pat == "*" { return true }
+    if pat == host { return true }
+    if pat.starts_with("*.") {
+        let suffix = pat[1..pat.len()]
+        return host.len() > suffix.len() && host.ends_with(suffix)
+    }
+    false
+}
+
+pub fn judge(pol: Policy, url: str) -> str {
+    let p = parse(url)
+    if !p.ok {
+        return "DENY rule=invalid_url reason=${p.reason} url=$url"
+    }
+    if p.scheme == "http" && !pol.allow_http {
+        return "DENY rule=cleartext_http url=$url"
+    }
+    let scheme_ok = false
+    let si: u64 = 0
+    while si < pol.schemes.len() {
+        if pol.schemes[si] == p.scheme { scheme_ok = true }
+        si = si + 1
+    }
+    if !scheme_ok {
+        return "DENY rule=scheme_not_allowed url=$url"
+    }
+    if is_private_host(p) && !pol.allow_private {
+        return "DENY rule=private_address url=$url"
+    }
+    if pol.ports.len() > 0 {
+        let effective = if p.has_port {
+            p.port
+        } else if p.scheme == "http" {
+            80
+        } else if p.scheme == "https" {
+            443
+        } else {
+            0
+        }
+        let port_ok = false
+        let pi: u64 = 0
+        while pi < pol.ports.len() {
+            if pol.ports[pi] == effective { port_ok = true }
+            pi = pi + 1
+        }
+        if !port_ok {
+            return "DENY rule=port_not_allowed url=$url"
+        }
+    }
+    let hi: u64 = 0
+    while hi < pol.hosts.len() {
+        if host_matches(pol.hosts[hi], p.host) {
+            return "ALLOW url=$url"
+        }
+        hi = hi + 1
+    }
+    "DENY rule=host_not_allowed url=$url"
+}
+
+
+@overflow(wrap)
+pub fn fnv1a64(data: Vec<u8>) -> u64 {
+    let hash: u64 = 14695981039346656037
+    let i: u64 = 0
+    while i < data.len() {
+        hash = (hash ^ data[i].to_u64()) * 1099511628211
+        i = i + 1
+    }
+    hash
+}
+
+pub fn receipt(status: u64, body: Vec<u8>, url: str) -> str {
+    let digest = fnv1a64(body)
+    "POSTED status=$status bytes=${body.len()} fnv1a64=$digest url=$url\n"
+}
+
+priv fn json_escape(value: str) -> str {
+    let hexd = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 34 {
+            out.push(92)
+            out.push(34)
+        } else if b == 92 {
+            out.push(92)
+            out.push(92)
+        } else if b == 10 {
+            out.push(92)
+            out.push(110)
+        } else if b == 13 {
+            out.push(92)
+            out.push(114)
+        } else if b == 9 {
+            out.push(92)
+            out.push(116)
+        } else if b < 32 {
+            out.push(92)
+            out.push(117)
+            out.push(48)
+            out.push(48)
+            out.push(hexd.byte((b / 16).to_u64()))
+            out.push(hexd.byte((b % 16).to_u64()))
+        } else {
+            out.push(b)
+        }
+        i = i + 1
+    }
+    std.bytes.to_str(out.view_of()) ?? ""
+}
+
+// Fill the template's {{key}} places from the key=value pairs. Returns
+// (body, problem): problem is "" on success, "missing:<key>" when a place
+// has no pair, or "unclosed" when a "{{" never meets its "}}". A repeated
+// key fills its place with the last value given.
+pub fn build_body(template: str, pairs: Vec<(str, str)>) -> (str, str) {
+    let out = ""
+    let rest = template.clone()
+    while true {
+        let open = rest.find("{{") ?? rest.len()
+        if open >= rest.len() {
+            out.push(rest)
+            return (out, "")
+        }
+        out.push(rest[0..open])
+        let after = rest[open + 2..rest.len()]
+        let close = after.find("}}") ?? after.len()
+        if close >= after.len() {
+            return (out, "unclosed")
+        }
+        let key = after[0..close]
+        let value = ""
+        let found = false
+        let pi: u64 = 0
+        while pi < pairs.len() {
+            if pairs[pi].0 == key {
+                value = pairs[pi].1.clone()
+                found = true
+            }
+            pi = pi + 1
+        }
+        if !found {
+            return (out, "missing:$key")
+        }
+        out.push(json_escape(value))
+        rest = after[close + 2..after.len()].clone()
+    }
+    (out, "")
+}
+
+// ---------------------------------------------------------------------
+// The registered operation. Forge registers exactly ONE
+// operation: hook_validate, a validation request the Xahau
+// node answers without any transaction, account, or key. The
+// SOL audit's rule for Petition stands here in its narrowest
+// form: an operation the table does not name earns
+// FORGE_ERROR op=<op> before the Gate judgement, before the
+// template is read, before the wire. SetHook stands outside
+// this table by design: this spell asks about Hooks and never
+// installs one.
+// ---------------------------------------------------------------------
+
+/// One registered operation: its name, the params keys it
+/// requires, its any-of group (at least one member must stand
+/// present; empty when the operation has no group), and its
+/// allowed top-level keys with their value kinds. A kind is one
+/// letter: s string, n number, b boolean, o object, a array,
+/// u null, ? any kind.
+struct OpSpec {
+    name: str,
+    required: Vec<str>,
+    any_of: Vec<str>,
+    keys: Vec<(str, str)>,
+}
+
+/// The registered table: one entry. hook_validate takes one
+/// key, code, the CreateCode wasm spelled in hex, as a string.
+pub fn op_spec(op: str) -> Option<OpSpec> {
+    if op == "hook_validate" {
+        return Option<OpSpec>.Some(OpSpec { name: "hook_validate", required: ["code"], any_of: [], keys: [
+            ("code", "s"),
+        ] })
+    }
+    Option<OpSpec>.None
+}
+
+/// The local pipeline checks from Hookcraft S2 that a byte
+/// string can carry: well-formed even-length hex, the module
+/// at most 65,535 bytes (the Hooks size cap), and the wasm
+/// magic 0061736D at the head. Returns "" when the code
+/// stands, else the refusal word. The node's hook_validate
+/// verdict judges the rest; this fence only keeps malformed
+/// code off the wire.
+pub fn code_shape_ok(code: str) -> str {
+    if code.len() == 0 { return "empty" }
+    if code.len() % 2 == 1 { return "odd_length" }
+    let i: u64 = 0
+    while i < code.len() {
+        if !is_hex(code.byte(i)) { return "bad_hex" }
+        i = i + 1
+    }
+    if code.len() / 2 > 65535 { return "too_large" }
+    if code.len() < 8 || code[0..8] != "0061736D" && code[0..8] != "0061736d" { return "bad_magic" }
+    ""
+}
+
+/// Finds the code member of a validated params tree and runs
+/// the local pipeline checks on its value. Returns "" when
+/// the code stands (or stands absent, which the schema check
+/// has already judged), else the refusal word.
+pub fn code_value_problem(value: JsonValue) -> str {
+    if value is .Object(pairs) {
+        let i: u64 = 0
+        while i < pairs.len() {
+            if pairs[i].0 == "code" {
+                if pairs[i].1 is .Text(s) { return code_shape_ok(s) }
+            }
+            i = i + 1
+        }
+    }
+    ""
+}
+
+/// The forbidden key family: mutation and key-material names. A
+/// key from this family, at any depth in the params, refuses the
+/// run before the wire.
+priv fn is_forbidden_key(key: str) -> bool {
+    key == "method" || key == "tx_blob" || key == "secret" || key == "seed"
+        || key == "passphrase" || key == "master_key" || key == "regular_key"
+        || key == "signing_key"
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn trim_ws(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && is_space(s.byte(start)) { start = start + 1 }
+    while end > start && is_space(s.byte(end - 1)) { end = end - 1 }
+    if start >= end { "" } else { s[start..end] }
+}
+
+/// A parsed JSON value: the tree the structural parser builds.
+/// A number keeps its literal text, validated against the JSON
+/// number grammar, so the serializer writes the caller's number
+/// back as it stood and no float ever rounds it. A string stands
+/// decoded: its escapes are resolved, so a key is the name it
+/// spells, never the spelling it arrived in. An object keeps
+/// its members in document order.
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(str),
+    Text(str),
+    Array(Vec<JsonValue>),
+    Object(Vec<(str, JsonValue)>),
+}
+
+/// The deepest nesting the parser admits. The registered params
+/// shapes nest a handful of levels. A text nested past this
+/// bound is not a params object this spell will judge: the
+/// parse refuses it as shape.
+pub const JSON_MAX_DEPTH: u64 = 100
+
+priv fn jskip(text: str, pos: u64) -> u64 {
+    let p = pos
+    while p < text.len() && is_space(text.byte(p)) { p = p + 1 }
+    p
+}
+
+/// Reads four hex digits at pos. Returns (value, true), or
+/// (0, false) when the four bytes are not hex digits or the
+/// text ends first.
+priv fn hex4(text: str, pos: u64) -> (u64, bool) {
+    if pos + 4 > text.len() { return (0, false) }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b = text.byte(pos + i)
+        if b >= 48 && b <= 57 {
+            v = v * 16 + (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            v = v * 16 + (b - 87).to_u64()
+        } else if b >= 65 && b <= 70 {
+            v = v * 16 + (b - 55).to_u64()
+        } else {
+            return (0, false)
+        }
+        i = i + 1
+    }
+    (v, true)
+}
+
+/// Parses a JSON string starting on its opening quote. Returns
+/// (the decoded string, the position past the closing quote,
+/// "") on success, or (None, pos, "shape") on an unterminated
+/// string, a raw control byte, a bad escape, or a lone
+/// surrogate. The escapes decode here: quote, backslash,
+/// slash, backspace, form feed, newline, carriage return, tab,
+/// and the \uXXXX form, with a surrogate pair read as one code
+/// point and written out as UTF-8.
+priv fn parse_string(text: str, pos: u64) -> (Option<str>, u64, str) {
+    let out: Vec<u8> = []
+    let p = pos + 1
+    while p < text.len() {
+        let b = text.byte(p)
+        if b == 34 {
+            let s = std.bytes.to_str(out.view_of()) ?? ""
+            return (Option<str>.Some(s), p + 1, "")
+        }
+        if b < 32 { return (Option<str>.None, p, "shape") }
+        if b != 92 {
+            out.push(b)
+            p = p + 1
+        } else {
+            if p + 1 >= text.len() { return (Option<str>.None, p, "shape") }
+            let e = text.byte(p + 1)
+            if e == 34 {
+                out.push(34)
+                p = p + 2
+            } else if e == 92 {
+                out.push(92)
+                p = p + 2
+            } else if e == 47 {
+                out.push(47)
+                p = p + 2
+            } else if e == 98 {
+                out.push(8)
+                p = p + 2
+            } else if e == 102 {
+                out.push(12)
+                p = p + 2
+            } else if e == 110 {
+                out.push(10)
+                p = p + 2
+            } else if e == 114 {
+                out.push(13)
+                p = p + 2
+            } else if e == 116 {
+                out.push(9)
+                p = p + 2
+            } else if e == 117 {
+                let (cp0, ok0) = hex4(text, p + 2)
+                if !ok0 { return (Option<str>.None, p, "shape") }
+                let cp = cp0
+                let adv: u64 = 6
+                if cp0 >= 55296 && cp0 <= 56319 {
+                    let n = p + 6
+                    if n + 1 >= text.len() || text.byte(n) != 92 || text.byte(n + 1) != 117 {
+                        return (Option<str>.None, p, "shape")
+                    }
+                    let (lo, ok1) = hex4(text, n + 2)
+                    if !ok1 || lo < 56320 || lo > 57343 {
+                        return (Option<str>.None, p, "shape")
+                    }
+                    cp = 65536 + (cp0 - 55296) * 1024 + (lo - 56320)
+                    adv = 12
+                } else if cp0 >= 56320 && cp0 <= 57343 {
+                    return (Option<str>.None, p, "shape")
+                }
+                if cp < 128 {
+                    out.push(cp.to_u8())
+                } else if cp < 2048 {
+                    out.push((192 + cp / 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                } else if cp < 65536 {
+                    out.push((224 + cp / 4096).to_u8())
+                    out.push((128 + (cp / 64) % 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                } else {
+                    out.push((240 + cp / 262144).to_u8())
+                    out.push((128 + (cp / 4096) % 64).to_u8())
+                    out.push((128 + (cp / 64) % 64).to_u8())
+                    out.push((128 + cp % 64).to_u8())
+                }
+                p = p + adv
+            } else {
+                return (Option<str>.None, p, "shape")
+            }
+        }
+    }
+    (Option<str>.None, p, "shape")
+}
+
+/// Validates a JSON number at pos: an optional minus, an
+/// integer part with no leading zero, an optional fraction,
+/// an optional exponent. Returns the position past the number
+/// and whether the grammar held.
+priv fn parse_number(text: str, pos: u64) -> (u64, bool) {
+    let p = pos
+    if p < text.len() && text.byte(p) == 45 { p = p + 1 }
+    if p >= text.len() { return (p, false) }
+    let b = text.byte(p)
+    if b == 48 {
+        p = p + 1
+    } else if b >= 49 && b <= 57 {
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    } else {
+        return (p, false)
+    }
+    if p < text.len() && text.byte(p) == 46 {
+        p = p + 1
+        if p >= text.len() || !is_digit(text.byte(p)) { return (p, false) }
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    }
+    if p < text.len() && (text.byte(p) == 101 || text.byte(p) == 69) {
+        p = p + 1
+        if p < text.len() && (text.byte(p) == 43 || text.byte(p) == 45) { p = p + 1 }
+        if p >= text.len() || !is_digit(text.byte(p)) { return (p, false) }
+        while p < text.len() && is_digit(text.byte(p)) { p = p + 1 }
+    }
+    (p, true)
+}
+
+/// Parses one JSON value at pos. Returns (the value, the
+/// position past it, "") on success, or (None, pos, problem)
+/// with problem "shape" for malformed JSON or
+/// "duplicate=<key>" for a repeated object key. depth counts
+/// the containers around this value.
+priv fn parse_value(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    let p = jskip(text, pos)
+    if p >= text.len() { return (Option<JsonValue>.None, p, "shape") }
+    let b = text.byte(p)
+    if b == 123 { return parse_object(text, p, depth) }
+    if b == 91 { return parse_array(text, p, depth) }
+    if b == 34 {
+        let (s, np, problem) = parse_string(text, p)
+        if problem.len() > 0 { return (Option<JsonValue>.None, np, problem) }
+        return (Option<JsonValue>.Some(JsonValue.Text(s ?? "")), np, "")
+    }
+    if b == 116 {
+        if p + 4 <= text.len() && text[p..p + 4] == "true" {
+            return (Option<JsonValue>.Some(JsonValue.Bool(true)), p + 4, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 102 {
+        if p + 5 <= text.len() && text[p..p + 5] == "false" {
+            return (Option<JsonValue>.Some(JsonValue.Bool(false)), p + 5, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 110 {
+        if p + 4 <= text.len() && text[p..p + 4] == "null" {
+            return (Option<JsonValue>.Some(JsonValue.Null), p + 4, "")
+        }
+        return (Option<JsonValue>.None, p, "shape")
+    }
+    if b == 45 || is_digit(b) {
+        let (np, ok) = parse_number(text, p)
+        if !ok { return (Option<JsonValue>.None, p, "shape") }
+        return (Option<JsonValue>.Some(JsonValue.Number(text[p..np].clone())), np, "")
+    }
+    (Option<JsonValue>.None, p, "shape")
+}
+
+priv fn parse_object(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    if depth >= JSON_MAX_DEPTH { return (Option<JsonValue>.None, pos, "shape") }
+    let pairs: Vec<(str, JsonValue)> = []
+    let p = jskip(text, pos + 1)
+    if p < text.len() && text.byte(p) == 125 {
+        return (Option<JsonValue>.Some(JsonValue.Object(pairs)), p + 1, "")
+    }
+    while true {
+        let start = jskip(text, p)
+        if start >= text.len() || text.byte(start) != 34 {
+            return (Option<JsonValue>.None, start, "shape")
+        }
+        let (key, after_key, problem) = parse_string(text, start)
+        if problem.len() > 0 { return (Option<JsonValue>.None, after_key, problem) }
+        let name = key ?? ""
+        let di: u64 = 0
+        while di < pairs.len() {
+            if pairs[di].0 == name {
+                return (Option<JsonValue>.None, after_key, "duplicate=$name")
+            }
+            di = di + 1
+        }
+        let colon = jskip(text, after_key)
+        if colon >= text.len() || text.byte(colon) != 58 {
+            return (Option<JsonValue>.None, colon, "shape")
+        }
+        let (value, after_value, problem2) = parse_value(text, colon + 1, depth + 1)
+        if problem2.len() > 0 { return (Option<JsonValue>.None, after_value, problem2) }
+        match value {
+            Option.Some(v) => pairs.push((name, v)),
+            Option.None => return (Option<JsonValue>.None, after_value, "shape"),
+        }
+        let sep = jskip(text, after_value)
+        if sep >= text.len() { return (Option<JsonValue>.None, sep, "shape") }
+        if text.byte(sep) == 44 {
+            p = sep + 1
+        } else if text.byte(sep) == 125 {
+            return (Option<JsonValue>.Some(JsonValue.Object(pairs)), sep + 1, "")
+        } else {
+            return (Option<JsonValue>.None, sep, "shape")
+        }
+    }
+    (Option<JsonValue>.None, pos, "shape")
+}
+
+priv fn parse_array(text: str, pos: u64, depth: u64) -> (Option<JsonValue>, u64, str) {
+    if depth >= JSON_MAX_DEPTH { return (Option<JsonValue>.None, pos, "shape") }
+    let items: Vec<JsonValue> = []
+    let p = jskip(text, pos + 1)
+    if p < text.len() && text.byte(p) == 93 {
+        return (Option<JsonValue>.Some(JsonValue.Array(items)), p + 1, "")
+    }
+    let start = p
+    while true {
+        let (value, after_value, problem) = parse_value(text, start, depth + 1)
+        if problem.len() > 0 { return (Option<JsonValue>.None, after_value, problem) }
+        match value {
+            Option.Some(v) => items.push(v),
+            Option.None => return (Option<JsonValue>.None, after_value, "shape"),
+        }
+        let sep = jskip(text, after_value)
+        if sep >= text.len() { return (Option<JsonValue>.None, sep, "shape") }
+        if text.byte(sep) == 44 {
+            start = sep + 1
+        } else if text.byte(sep) == 93 {
+            return (Option<JsonValue>.Some(JsonValue.Array(items)), sep + 1, "")
+        } else {
+            return (Option<JsonValue>.None, sep, "shape")
+        }
+    }
+    (Option<JsonValue>.None, pos, "shape")
+}
+
+/// Parses a filled params text as exactly one JSON object.
+/// Content after the root object refuses: the text is the
+/// object, the whole object, and nothing after it. Returns
+/// (the object tree, "") on success, or (None, problem) with
+/// problem "shape" or "duplicate=<key>".
+pub fn parse_params(params: str) -> (Option<JsonValue>, str) {
+    let text = trim_ws(params)
+    let (value, pos, problem) = parse_value(text, 0, 0)
+    if problem.len() > 0 { return (Option<JsonValue>.None, problem) }
+    if jskip(text, pos) != text.len() { return (Option<JsonValue>.None, "shape") }
+    match value {
+        Option.Some(v) => {
+            if v is .Object(_) {
+                (Option<JsonValue>.Some(v), "")
+            } else {
+                (Option<JsonValue>.None, "shape")
+            }
+        }
+        Option.None => (Option<JsonValue>.None, "shape"),
+    }
+}
+
+/// The schema kind letter of a parsed value: s string, n
+/// number, b boolean, o object, a array, u null.
+priv fn kind_of(value: JsonValue) -> str {
+    if value is .Text(_) { return "s" }
+    if value is .Number(_) { return "n" }
+    if value is .Bool(_) { return "b" }
+    if value is .Object(_) { return "o" }
+    if value is .Array(_) { return "a" }
+    "u"
+}
+
+/// Walks a parsed value and returns the first forbidden key
+/// name it holds, at any depth, in document order. The keys
+/// stand decoded: an escaped spelling names the same key.
+/// Returns "" when no forbidden key stands in the tree.
+priv fn forbidden_in(value: JsonValue) -> str {
+    if value is .Object(pairs) {
+        let i: u64 = 0
+        while i < pairs.len() {
+            if is_forbidden_key(pairs[i].0) { return pairs[i].0.clone() }
+            let inner = forbidden_in(pairs[i].1)
+            if inner.len() > 0 { return inner }
+            i = i + 1
+        }
+    }
+    if value is .Array(items) {
+        let i: u64 = 0
+        while i < items.len() {
+            let inner = forbidden_in(items[i])
+            if inner.len() > 0 { return inner }
+            i = i + 1
+        }
+    }
+    ""
+}
+
+/// Judges a parsed params object against an operation's
+/// registered schema. Returns "" when the shape stands, else
+/// the PARAM_ERROR suffix: forbidden=<key>, key=<key>,
+/// kind=<key>, duplicate=<key>, or missing=<key> (for an
+/// any-of group, missing=<a>|<b>|<c>). The parser has already
+/// refused duplicate keys at every depth; the top-level
+/// repeat check stands here as well, so a hand-built tree
+/// faces the same law. The check judges the key set and the
+/// value kinds. The values themselves are the node's to
+/// judge.
+pub fn validate_params(spec: OpSpec, value: JsonValue) -> str {
+    let bad = forbidden_in(value)
+    if bad.len() > 0 { return "forbidden=$bad" }
+    if value is .Object(pairs) {
+        // Top-level keys: the allowed set, the value kinds, no repeats.
+        let top: Vec<(str, str)> = []
+        let ti: u64 = 0
+        while ti < pairs.len() {
+            let key = pairs[ti].0
+            let kind = kind_of(pairs[ti].1)
+            let di: u64 = 0
+            while di < top.len() {
+                if top[di].0 == key { return "duplicate=$key" }
+                di = di + 1
+            }
+            top.push((key.clone(), kind.clone()))
+            let allowed_kind = ""
+            let ki: u64 = 0
+            while ki < spec.keys.len() {
+                if spec.keys[ki].0 == key { allowed_kind = spec.keys[ki].1 }
+                ki = ki + 1
+            }
+            if allowed_kind == "" { return "key=$key" }
+            if allowed_kind != "?" && allowed_kind != kind { return "kind=$key" }
+            ti = ti + 1
+        }
+        // Required keys.
+        let ri: u64 = 0
+        while ri < spec.required.len() {
+            let req = spec.required[ri]
+            let present = false
+            let pi: u64 = 0
+            while pi < top.len() {
+                if top[pi].0 == req { present = true }
+                pi = pi + 1
+            }
+            if !present { return "missing=$req" }
+            ri = ri + 1
+        }
+        // The any-of group: at least one member present.
+        if spec.any_of.len() > 0 {
+            let any_present = false
+            let ai: u64 = 0
+            while ai < spec.any_of.len() {
+                let pi: u64 = 0
+                while pi < top.len() {
+                    if top[pi].0 == spec.any_of[ai] { any_present = true }
+                    pi = pi + 1
+                }
+                ai = ai + 1
+            }
+            if !any_present {
+                let joined = ""
+                let ji: u64 = 0
+                while ji < spec.any_of.len() {
+                    if ji > 0 { joined.push("|") }
+                    joined.push(spec.any_of[ji])
+                    ji = ji + 1
+                }
+                return "missing=$joined"
+            }
+        }
+        return ""
+    }
+    "shape"
+}
+
+/// Judges a filled params text against an operation's
+/// registered schema: parse the text as exactly one JSON
+/// object, then judge the tree. Returns "" when the shape
+/// stands, else the PARAM_ERROR suffix: shape,
+/// forbidden=<key>, key=<key>, kind=<key>, duplicate=<key>,
+/// or missing=<key>.
+priv fn check_params(spec: OpSpec, params: str) -> str {
+    let (value, problem) = parse_params(params)
+    if problem.len() > 0 { return problem }
+    match value {
+        Option.Some(v) => validate_params(spec, v),
+        Option.None => "shape",
+    }
+}
+
+/// Serializes a parsed value once, in canonical form: object
+/// members in document order, strings escaped by the same
+/// rules the value fill uses, number literals as they stood.
+/// The output is a function of the tree alone. No caller text
+/// reaches the wire unexamined: what serializes here was
+/// parsed first.
+pub fn serialize_json(value: JsonValue) -> str {
+    if value is .Null { return "null" }
+    if value is .Bool(b) { return if b { "true" } else { "false" } }
+    if value is .Number(raw) { return raw.clone() }
+    if value is .Text(s) { return "\"${json_escape(s)}\"" }
+    if value is .Array(items) {
+        let out = "["
+        let i: u64 = 0
+        while i < items.len() {
+            if i > 0 { out.push(",") }
+            out.push(serialize_json(items[i]))
+            i = i + 1
+        }
+        out.push("]")
+        return out
+    }
+    if value is .Object(pairs) {
+        let out = "{"
+        let i: u64 = 0
+        while i < pairs.len() {
+            if i > 0 { out.push(",") }
+            out.push("\"")
+            out.push(json_escape(pairs[i].0))
+            out.push("\":")
+            out.push(serialize_json(pairs[i].1))
+            i = i + 1
+        }
+        out.push("}")
+        return out
+    }
+    ""
+}
+
+/// Builds the JSON-RPC envelope from a validated params tree.
+/// The envelope is itself a parsed-data structure: the method
+/// member holds the registered spec's name, the params member
+/// holds the one params object, and the whole envelope
+/// serializes once. No caller text enters the envelope except
+/// through the tree, so no template can name a method or add
+/// a member beside the two the spell builds.
+pub fn build_envelope(spec: OpSpec, value: JsonValue) -> str {
+    let envelope = JsonValue.Object([
+        ("method", JsonValue.Text(spec.name.clone())),
+        ("params", JsonValue.Array([value.clone()])),
+    ])
+    serialize_json(envelope)
+}
+
+fn post(url: str, body_text: str, max: u64) -> (str, u8) needs { http.Client } {
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body_text)
+        .with_timeout(http.ClientTimeout { total_ms: 20_000 })
+        .with_max_response_bytes(max)
+    try {
+        let resp = http.Client.execute(req)?
+        let raw = resp.bytes()
+        let body: Vec<u8> = []
+        let bi: u64 = 0
+        while bi < raw.len() {
+            body.push(raw[bi])
+            bi = bi + 1
+        }
+        let text = std.text.from_utf8_lossy(raw)
+        let head = receipt(resp.status.to_u64(), body, url)
+        ("${head}${text}", 0)
+    } catch {
+        err => match err {
+            http.ClientError.Response { kind, .. } => match kind {
+                http.ResponseError.BodyTooLarge { seen, max: cap } => ("EXCEEDED limit=$cap len=$seen url=$url\n", 1),
+                _ => ("POST_ERROR url=$url\n", 1),
+            },
+            _ => ("POST_ERROR url=$url\n", 1),
+        }
+    }
+}
+
+priv fn parse_limit(s: str) -> u64 {
+    // 0 means "not a usable limit": empty, non-digit, or zero.
+    if s.len() == 0 { return 0 }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        if v <= 1_000_000_000_000 { v = v * 10 + (b - 48).to_u64() }
+        i = i + 1
+    }
+    v
+}
+
+// The operator ceiling on the response limit, compiled into the
+// spell. BG-05 (the SOL audit): a caller must not expand its own
+// resource allowance. The ceiling is 1 MiB, the house number:
+// Blood Measure caps at 1 MiB and the spellbook MCP caps a run
+// at 1 MiB. A caller may ask for a smaller limit. A request past
+// the ceiling is refused, never clamped and served. The operator
+// changes the ceiling by changing this line and rebuilding.
+pub const OPERATOR_MAX: u64 = 1048576
+
+// Resolves a caller-supplied limit argument against the ceiling.
+// Returns (limit, "") on success, (0, "bad") for an unusable
+// argument, and (0, "ceiling") for a usable argument past the
+// operator ceiling.
+pub fn resolve_limit(s: str) -> (u64, str) {
+    let v = parse_limit(s)
+    if v == 0 { return (0, "bad") }
+    if v > OPERATOR_MAX { return (0, "ceiling") }
+    (v, "")
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 {
+            std.sys.Stdio.write_out("FORGE_ERROR usage\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[0])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("POLICY_ERROR file=${args[0]}\n")?
+            2
+        } else if !(try { std.sys.Fs.exists(args[3])? } catch { std.sys.IoError { .. } => false }) {
+            std.sys.Stdio.write_out("TEMPLATE_ERROR file=${args[3]}\n")?
+            2
+        } else {
+            let text = std.sys.Fs.read_text(args[0])?
+            let pol = parse_policy(text)
+            if pol.error_line > 0 {
+                std.sys.Stdio.write_out("POLICY_ERROR line=${pol.error_line}\n")?
+                2
+            } else {
+                let pairs: Vec<(str, str)> = []
+                let max: u64 = 262144
+                let max_problem = ""
+                let max_arg = ""
+                let bad_arg = ""
+                let ai: u64 = 4
+                while ai < args.len() {
+                    let arg = args[ai]
+                    let eq = arg.find("=") ?? arg.len()
+                    if eq >= arg.len() {
+                        bad_arg = arg.clone()
+                    } else if arg[0..eq] == "max_bytes" {
+                        max_arg = arg[eq + 1..arg.len()].clone()
+                        let (v, problem) = resolve_limit(max_arg)
+                        max = v
+                        max_problem = problem
+                    } else {
+                        pairs.push((arg[0..eq].clone(), arg[eq + 1..arg.len()].clone()))
+                    }
+                    ai = ai + 1
+                }
+                if bad_arg.len() > 0 {
+                    std.sys.Stdio.write_out("FORGE_ERROR arg=$bad_arg\n")?
+                    2
+                } else if max_problem == "bad" {
+                    std.sys.Stdio.write_out("FORGE_ERROR max_bytes\n")?
+                    2
+                } else if max_problem == "ceiling" {
+                    std.sys.Stdio.write_out("FORGE_ERROR max_bytes=$max_arg ceiling=$OPERATOR_MAX\n")?
+                    2
+                } else {
+                    match op_spec(args[2]) {
+                        Option.None => {
+                            std.sys.Stdio.write_out("FORGE_ERROR op=${args[2]}\n")?
+                            2
+                        }
+                        Option.Some(spec) => {
+                            let verdict = judge(pol, args[1])
+                            if verdict.starts_with("DENY") {
+                                std.sys.Stdio.write_out("${verdict}\n")?
+                                1
+                            } else {
+                                let template = std.sys.Fs.read_text(args[3])?
+                                let (body_text, problem) = build_body(template, pairs)
+                                if problem == "unclosed" {
+                                    std.sys.Stdio.write_out("TEMPLATE_ERROR unclosed\n")?
+                                    2
+                                } else if problem.starts_with("missing:") {
+                                    let key = problem[8..problem.len()]
+                                    std.sys.Stdio.write_out("TEMPLATE_ERROR missing=$key\n")?
+                                    2
+                                } else {
+                                    let (params_value, parse_problem) = parse_params(body_text)
+                                    if parse_problem.len() > 0 {
+                                        std.sys.Stdio.write_out("PARAM_ERROR $parse_problem\n")?
+                                        2
+                                    } else {
+                                        match params_value {
+                                            Option.None => {
+                                                std.sys.Stdio.write_out("PARAM_ERROR shape\n")?
+                                                2
+                                            }
+                                            Option.Some(tree) => {
+                                                let shape_problem = validate_params(spec, tree)
+                                                if shape_problem.len() > 0 {
+                                                    std.sys.Stdio.write_out("PARAM_ERROR $shape_problem\n")?
+                                                    2
+                                                } else if code_value_problem(tree).len() > 0 {
+                                                    let cp = code_value_problem(tree)
+                                                    std.sys.Stdio.write_out("PARAM_ERROR code=$cp\n")?
+                                                    2
+                                                } else {
+                                                    let cfg = http.ClientFetchConfig { allow_http: pol.allow_http, allow_private_ips: pol.allow_private }
+                                                    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+                                                        let (out, code) = post(args[1], build_envelope(spec, tree), max)
+                                                        std.sys.Stdio.write_out(out)?
+                                                        code
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "fnv1a64 known vectors" {
+    assert fnv1a64(std.bytes.of_str("")) == 14695981039346656037
+    assert fnv1a64(std.bytes.of_str("a")) == 12638187200555641996
+    assert fnv1a64(std.bytes.of_str("Hello from Blood Mock.\n")) == 13309700358235359949
+}
+
+test "the gate chain denies before any fetch is built" {
+    let pol = parse_policy("scheme https\nhost example.com\nport 443\n")
+    assert pol.error_line == 0
+    assert judge(pol, "http://127.0.0.1:8797/hello") == "DENY rule=cleartext_http url=http://127.0.0.1:8797/hello"
+    let lab = parse_policy("scheme http\nhost 127.0.0.1\nport 8797\nallow_http true\nallow_private true\n")
+    assert judge(lab, "http://127.0.0.1:8797/hello") == "ALLOW url=http://127.0.0.1:8797/hello"
+    assert judge(lab, "http://127.0.0.2:8797/hello") == "DENY rule=host_not_allowed url=http://127.0.0.2:8797/hello"
+}
+
+test "the receipt line names status, bytes, and digest" {
+    let body = std.bytes.of_str("abc")
+    assert receipt(200, body, "http://127.0.0.1:8797/") == "POSTED status=200 bytes=3 fnv1a64=${fnv1a64(body)} url=http://127.0.0.1:8797/\n"
+    assert receipt(404, std.bytes.of_str(""), "http://x/") == "POSTED status=404 bytes=0 fnv1a64=14695981039346656037 url=http://x/\n"
+}
+
+test "template places fill from pairs, escaped as JSON data" {
+    let pairs: Vec<(str, str)> = [("account", "rABC"), ("note", "he said \"hi\"\\bye\n")]
+    let (body, problem) = build_body("{\"account\": \"{{account}}\", \"note\": \"{{note}}\"}", pairs)
+    assert problem == ""
+    assert body == "{\"account\": \"rABC\", \"note\": \"he said \\\"hi\\\"\\\\bye\\n\"}"
+}
+
+test "a repeated key fills with the last value" {
+    let pairs: Vec<(str, str)> = [("k", "first"), ("k", "second")]
+    let (body, problem) = build_body("v={{k}}", pairs)
+    assert problem == ""
+    assert body == "v=second"
+}
+
+test "a missing key and an unclosed place are template errors" {
+    let pairs: Vec<(str, str)> = [("a", "1")]
+    let (_b1, p1) = build_body("{\"x\": \"{{nope}}\"}", pairs)
+    assert p1 == "missing:nope"
+    let (_b2, p2) = build_body("open {{a", pairs)
+    assert p2 == "unclosed"
+}
+
+test "limit parsing" {
+    assert parse_limit("65536") == 65536
+    assert parse_limit("0") == 0
+    assert parse_limit("12x") == 0
+    assert parse_limit("") == 0
+}
+
+test "the operator ceiling binds every limit request" {
+    // BG-05: below and at the ceiling, the caller's word stands.
+    let (a, pa) = resolve_limit("262144")
+    assert a == 262144 && pa == ""
+    let (b, pb) = resolve_limit("1048576")
+    assert b == 1048576 && pb == ""
+    // One byte past the ceiling refuses, and names its reason.
+    let (c, pc) = resolve_limit("1048577")
+    assert c == 0 && pc == "ceiling"
+    let (d, pd) = resolve_limit("99999999999999999999999999")
+    assert d == 0 && pd == "ceiling"
+    // Unusable arguments stay unusable, a separate refusal.
+    let (e, pe) = resolve_limit("0")
+    assert e == 0 && pe == "bad"
+    let (f, pf) = resolve_limit("")
+    assert f == 0 && pf == "bad"
+}
+
+// Test helper: the spec of a registered operation, or an empty
+// spec for an unregistered one. The table test below proves the
+// registered names resolve, so a failure there cannot hide here.
+priv fn spec_of(op: str) -> OpSpec {
+    match op_spec(op) {
+        Option.Some(s) => s,
+        Option.None => OpSpec { name: "", required: [], any_of: [], keys: [] },
+    }
+}
+
+// Test helper: the parsed tree of a params text that must
+// parse clean. A parse problem fails the test at the assert.
+priv fn tree_of(text: str) -> JsonValue {
+    let (value, problem) = parse_params(text)
+    assert problem == ""
+    match value {
+        Option.Some(v) => v,
+        Option.None => JsonValue.Null,
+    }
+}
+
+test "the operation table holds exactly one operation" {
+    // Forge registers hook_validate and nothing else. Every
+    // other name — mutations, installs, Petition's own reads —
+    // stands outside the table.
+    match op_spec("hook_validate") {
+        Option.Some(_) => {},
+        Option.None => { assert false },
+    }
+    let refused = ["submit", "submit_multisigned", "SetHook", "server_info", "account_info", "sign", ""]
+    let leaked: u64 = 0
+    let j: u64 = 0
+    while j < refused.len() {
+        match op_spec(refused[j]) {
+            Option.Some(_) => leaked = leaked + 1,
+            Option.None => {},
+        }
+        j = j + 1
+    }
+    assert leaked == 0
+}
+
+test "registered params pass the shape check" {
+    let hv = spec_of("hook_validate")
+    assert check_params(hv, "{\"code\":\"0061736D\"}") == ""
+    assert check_params(hv, " { \"code\" : \"0061736D01000000\" } ") == ""
+}
+
+test "shape failures name themselves before the wire" {
+    let hv = spec_of("hook_validate")
+    // The one required key stands missing.
+    assert check_params(hv, "{}") == "missing=code"
+    // A key outside the allowed set.
+    assert check_params(hv, "{\"code\":\"00\",\"bogus\":1}") == "key=bogus"
+    // A value of the wrong kind.
+    assert check_params(hv, "{\"code\":5}") == "kind=code"
+    // A repeated top-level key.
+    assert check_params(hv, "{\"code\":\"00\",\"code\":\"11\"}") == "duplicate=code"
+    // The forbidden family, at top level.
+    assert check_params(hv, "{\"code\":\"00\",\"tx_blob\":\"AA\"}") == "forbidden=tx_blob"
+    assert check_params(hv, "{\"code\":\"00\",\"secret\":\"x\"}") == "forbidden=secret"
+    assert check_params(hv, "{\"code\":\"00\",\"method\":\"submit\"}") == "forbidden=method"
+    // Not an object, and an unbalanced object, are shape failures.
+    assert check_params(hv, "[1,2]") == "shape"
+    assert check_params(hv, "{\"code\":\"00\"") == "shape"
+    assert check_params(hv, "") == "shape"
+}
+
+test "the envelope carries the table's method word" {
+    assert build_envelope(spec_of("hook_validate"), tree_of("{\"code\":\"00\"}")) == "{\"method\":\"hook_validate\",\"params\":[{\"code\":\"00\"}]}"
+}
+
+test "escapes in keys decode before the key is judged" {
+    // BG-01-A, re-proven on Forge's chain: the parser decodes
+    // first, and the decoded name is the key that is judged.
+    let hv = spec_of("hook_validate")
+    assert check_params(hv, "{\"code\":\"00\",\"se\\u0063ret\":\"x\"}") == "forbidden=secret"
+    assert check_params(hv, "{\"code\":\"00\",\"\\u0074x_blob\":\"AA\"}") == "forbidden=tx_blob"
+    // An escaped spelling of the allowed key is the allowed key.
+    assert check_params(hv, "{\"cod\\u0065\":\"00\"}") == ""
+}
+
+test "content after the root object refuses" {
+    let hv = spec_of("hook_validate")
+    assert check_params(hv, "{\"code\":\"00\"} , \"method\":\"submit\"") == "shape"
+    assert check_params(hv, "{\"code\":\"00\"}{}") == "shape"
+    assert check_params(hv, "{\"code\":\"00\"} garbage") == "shape"
+    assert check_params(hv, "{\"code\":\"00\"}  \n") == ""
+}
+
+test "duplicate keys refuse at every depth" {
+    let hv = spec_of("hook_validate")
+    assert check_params(hv, "{\"code\":\"00\",\"code\":\"11\"}") == "duplicate=code"
+    assert check_params(hv, "{\"code\":{\"a\":1,\"a\":2}}") == "duplicate=a"
+}
+
+test "malformed literals and structures refuse as shape" {
+    let hv = spec_of("hook_validate")
+    assert check_params(hv, "{\"code\": tru}") == "shape"
+    assert check_params(hv, "{\"code\": [\"00\",]}") == "shape"
+    assert check_params(hv, "{\"code\": \"00\",}") == "shape"
+    assert check_params(hv, "{\"code\": 01}") == "shape"
+    assert check_params(hv, "{\"code\": \"0\\x0\"}") == "shape"
+}
+
+test "the envelope is built from the parsed data" {
+    assert build_envelope(spec_of("hook_validate"), tree_of(" { \"code\" : \"0\\u0030\" } ")) == "{\"method\":\"hook_validate\",\"params\":[{\"code\":\"00\"}]}"
+}
+
+test "the local pipeline checks hold their bounds" {
+    assert code_shape_ok("0061736D01000000") == ""
+    assert code_shape_ok("0061736d01000000") == ""
+    assert code_shape_ok("") == "empty"
+    assert code_shape_ok("0061736") == "odd_length"
+    assert code_shape_ok("0061736X") == "bad_hex"
+    assert code_shape_ok("00FF736D01000000") == "bad_magic"
+    assert code_shape_ok("0061") == "bad_magic"
+    assert code_value_problem(tree_of("{\"code\":\"0061736D\"}")) == ""
+    assert code_value_problem(tree_of("{\"code\":\"ZZ\"}")) == "bad_hex"
+}
